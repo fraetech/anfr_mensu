@@ -9,10 +9,18 @@ Usage:
 
 Produit : diff_202604_202605.json.gz
 
-Conventions JSON de sortie :
+Conventions JSON de sortie (format 2) :
   Clés courtes, aucun champ absent/vide.
   diff:  {"champ": [val_avant, val_apres]}
   add/del/mod à chaque niveau (station, antenne, émetteur, bande)
+  sup:   SUP_ID du support de la station
+  act:   codes d'action de la station, nomenclature hebdo
+         (AJO, SUP, ALL, EXT, CHI, CHA, CHL, CHT, CHH, CHP, CHZ)
+  on:    date de mise en service (émetteur, ou station à défaut d'émetteur)
+  off:   true si la date de mise en service d'un émetteur disparaît
+
+  Les dates administratives et les corrections de date (date → autre date)
+  ne sont pas considérées comme des changements.
 """
 
 import argparse
@@ -21,6 +29,7 @@ import json
 import logging
 import os
 import sys
+from collections import defaultdict
 from datetime import datetime
 
 logging.basicConfig(
@@ -50,6 +59,22 @@ CHAMPS_STATION = {
     "date_service": "dt_svc",
 }
 
+# Champs station exclus du diff : les dates sont soit administratives, soit
+# des corrections ; la mise en service (vide → date) est signalée par "on".
+CHAMPS_STATION_HORS_DIFF = {"date_implantation", "date_modif", "date_service"}
+
+# Code d'action associé à un champ station modifié
+ACTION_PAR_CHAMP = {
+    "sup": "CHI",
+    "adr": "CHA", "lieu": "CHA", "cp": "CHA", "insee": "CHA",
+    "lat": "CHL", "lon": "CHL",
+    "nat": "CHT", "haut": "CHH", "prop": "CHP",
+}
+
+# Ordre d'écriture des codes dans "act"
+ORDRE_ACTIONS = ["AJO", "SUP", "ALL", "EXT", "CHI", "CHA",
+                 "CHL", "CHT", "CHH", "CHP", "CHZ"]
+
 CHAMPS_ANTENNE = {
     "type_antenne": "type",
     "dimension":    "dim",
@@ -73,6 +98,29 @@ CHAMPS_BANDE = {
 # Helpers
 # ---------------------------------------------------------------------------
 
+def fusionner_station(sta: dict, ligne: dict) -> None:
+    """
+    Une station peut apparaître sur plusieurs supports (une ligne par support) :
+    on réunit les antennes et on garde les champs propres à chaque support.
+    """
+    sup = ligne.get("sup_id")
+    if sup not in sta["supports"]:
+        sta["supports"][sup] = ligne
+    connues = {a["aer_id"] for a in sta["antennes"]}
+    sta["antennes"] += [a for a in ligne.get("antennes", []) if a["aer_id"] not in connues]
+
+
+def vue_support(sta: dict, sup: str | None) -> dict:
+    """Station vue depuis le support `sup`, avec toutes ses antennes."""
+    return {**sta["supports"][sup], "antennes": sta["antennes"]}
+
+
+def cle_sup(sup: str | None) -> tuple:
+    """Tri numérique des SUP_ID, indépendant de l'ordre des lignes."""
+    s = sup or ""
+    return (len(s), s)
+
+
 def read_snapshot(path: str) -> dict:
     """
     Lit un .jsonl.gz ligne par ligne.
@@ -87,8 +135,11 @@ def read_snapshot(path: str) -> dict:
                 continue
             obj = json.loads(line)
             sta = obj.get("sta_nm_anfr")
-            if sta:
-                data[sta] = obj
+            if not sta:
+                continue
+            if sta not in data:
+                data[sta] = {"sta_nm_anfr": sta, "antennes": [], "supports": {}}
+            fusionner_station(data[sta], obj)
     log.info("  %s : %d stations", os.path.basename(path), len(data))
     return data
 
@@ -126,6 +177,14 @@ def normalise_bande(b: dict) -> tuple:
     return (b.get("f_debut"), b.get("f_fin"), b.get("unite"))
 
 
+def bandes_reelles(emr: dict) -> dict:
+    """{clé: bande} des seules bandes qui portent une fréquence."""
+    return {
+        normalise_bande(b): b for b in emr.get("bandes", [])
+        if b.get("f_debut") is not None or b.get("f_fin") is not None
+    }
+
+
 def bande_compact(b: dict) -> dict:
     """Bande complète en clés courtes, sans champs None."""
     obj = {}
@@ -145,7 +204,7 @@ def emetteur_compact(emr: dict) -> dict:
         v = emr.get(long)
         if v is not None:
             obj[court] = v
-    bandes = emr.get("bandes", [])
+    bandes = bandes_reelles(emr).values()
     if bandes:
         obj["ban"] = [bande_compact(b) for b in bandes]
     return obj
@@ -169,6 +228,8 @@ def antenne_compact(ant: dict) -> dict:
 def station_compact(sta: dict) -> dict:
     """Station complète en clés courtes (pour les ajouts dans le diff)."""
     obj = {"sta": sta["sta_nm_anfr"]}
+    if sta.get("sup_id"):
+        obj["sup"] = sta["sup_id"]
     for long, court in CHAMPS_STATION.items():
         v = sta.get(long)
         if v is not None:
@@ -185,23 +246,31 @@ def station_compact(sta: dict) -> dict:
 
 def diff_emetteur(emr_old: dict, emr_new: dict) -> dict | None:
     """
-    Compare deux emetteurs (meme emr_id).
+    Compare deux emetteurs (meme emr_id, ou paire retrait + ajout identique).
     Retourne None si identiques, sinon l'objet de diff.
     Le systeme est toujours inclus pour l'affichage contextuel.
     """
     sys_val = emr_old.get("systeme") or emr_new.get("systeme")
-    result = {"emr": emr_old["emr_id"]}
+    result = {"emr": emr_new["emr_id"]}
     if sys_val:
         result["sys"] = sys_val  # contexte toujours present
 
-    # Champs scalaires
-    d = diff_champs(emr_old, emr_new, CHAMPS_EMETTEUR)
-    if d:
-        result["diff"] = d
+    if emr_old.get("systeme") != emr_new.get("systeme"):
+        result["diff"] = {"sys": [emr_old.get("systeme"), emr_new.get("systeme")]}
+
+    # Mise en service : seuls vide → date et date → vide comptent
+    dt_old, dt_new = emr_old.get("date_service"), emr_new.get("date_service")
+    if dt_new and not dt_old:
+        result["on"] = dt_new
+        bandes = bandes_reelles(emr_new).values()
+        if bandes:
+            result["ban"] = [bande_compact(b) for b in bandes]
+    elif dt_old and not dt_new:
+        result["off"] = True
 
     # Bandes : comparaison par (fd, ff, u)
-    bandes_old = {normalise_bande(b): b for b in emr_old.get("bandes", [])}
-    bandes_new = {normalise_bande(b): b for b in emr_new.get("bandes", [])}
+    bandes_old = bandes_reelles(emr_old)
+    bandes_new = bandes_reelles(emr_new)
 
     ban_add = [bande_compact(bandes_new[k]) for k in bandes_new if k not in bandes_old]
     ban_del = [bande_compact(bandes_old[k]) for k in bandes_old if k not in bandes_new]
@@ -214,6 +283,35 @@ def diff_emetteur(emr_old: dict, emr_new: dict) -> dict | None:
     if set(result.keys()) <= {"emr", "sys"}:  # rien change hormis le contexte sys
         return None
     return result
+
+
+def apparier_identiques(retires: list, ajoutes: list) -> tuple[list, list, list]:
+    """
+    Apparie les retraits et ajouts d'un émetteur identique (même système, mêmes
+    bandes) sur une antenne : l'ANFR a seulement renuméroté l'émetteur.
+    Retourne (retraits restants, ajouts restants, paires (ancien, nouveau)).
+    """
+    def signature(e):
+        return (e.get("systeme"), frozenset(bandes_reelles(e)))
+
+    disponibles = defaultdict(list)
+    for e in ajoutes:
+        if e.get("systeme"):
+            disponibles[signature(e)].append(e)
+
+    restants, paires = [], []
+    for ancien in retires:
+        candidats = disponibles.get(signature(ancien))
+        if not candidats:
+            restants.append(ancien)
+            continue
+        # À signature égale, préférer celui qui a la même date de service
+        i = next((i for i, e in enumerate(candidats)
+                  if e.get("date_service") == ancien.get("date_service")), 0)
+        paires.append((ancien, candidats.pop(i)))
+
+    apparies = {n["emr_id"] for _, n in paires}
+    return restants, [e for e in ajoutes if e["emr_id"] not in apparies], paires
 
 
 # ---------------------------------------------------------------------------
@@ -236,16 +334,6 @@ def diff_antenne(ant_old: dict, ant_new: dict) -> dict | None:
         v = ant_new.get(long) if ant_new.get(long) is not None else ant_old.get(long)
         if v is not None:
             ctx[court] = v
-    sys_set = set()
-    for e in ant_old.get("emetteurs", []) + ant_new.get("emetteurs", []):
-        s = e.get("systeme")
-        if s:
-            sys_set.add(s)
-    if sys_set:
-        ctx["sys"] = sorted(sys_set)
-    if ctx:
-        result["ctx"] = ctx
-
     # Champs scalaires antenne
     d = diff_champs(ant_old, ant_new, CHAMPS_ANTENNE)
     if d:
@@ -258,14 +346,15 @@ def diff_antenne(ant_old: dict, ant_new: dict) -> dict | None:
     ids_old = set(emr_old_map)
     ids_new = set(emr_new_map)
 
-    emr_add = [emetteur_compact(emr_new_map[i]) for i in ids_new - ids_old]
-    emr_del = [emetteur_compact(emr_old_map[i]) for i in ids_old - ids_new]
-    emr_mod = []
+    retires, ajoutes, paires = apparier_identiques(
+        [emr_old_map[i] for i in sorted(ids_old - ids_new)],
+        [emr_new_map[i] for i in sorted(ids_new - ids_old)],
+    )
+    paires += [(emr_old_map[i], emr_new_map[i]) for i in sorted(ids_old & ids_new)]
 
-    for emr_id in ids_old & ids_new:
-        d_emr = diff_emetteur(emr_old_map[emr_id], emr_new_map[emr_id])
-        if d_emr:
-            emr_mod.append(d_emr)
+    emr_add = [emetteur_compact(e) for e in ajoutes]
+    emr_del = [emetteur_compact(e) for e in retires]
+    emr_mod = [d_emr for d_emr in (diff_emetteur(o, n) for o, n in paires) if d_emr]
 
     if emr_add:
         result["emr+"] = emr_add
@@ -274,9 +363,24 @@ def diff_antenne(ant_old: dict, ant_new: dict) -> dict | None:
     if emr_mod:
         result["emr~"] = emr_mod
 
-    # ctx est toujours present, donc on verifie qu'il y a autre chose que aer+ctx
-    if set(result.keys()) <= {"aer", "ctx"}:
+    if set(result.keys()) <= {"aer"}:
         return None
+
+    # Systèmes du contexte : tous si l'antenne change physiquement,
+    # sinon seulement ceux dont un émetteur change.
+    if "diff" in result:
+        sys_set = {e.get("systeme") for e in
+                   ant_old.get("emetteurs", []) + ant_new.get("emetteurs", [])}
+    else:
+        sys_set = set()
+        for e in emr_add + emr_del + emr_mod:
+            sys_set.add(e.get("sys"))
+            sys_set.update(e.get("diff", {}).get("sys", []))
+    sys_set.discard(None)
+    if sys_set:
+        ctx["sys"] = sorted(sys_set)
+    if ctx:
+        result["ctx"] = ctx
     return result
 
 
@@ -284,11 +388,46 @@ def diff_antenne(ant_old: dict, ant_new: dict) -> dict | None:
 # Diff station
 # ---------------------------------------------------------------------------
 
+def codes_action(result: dict) -> list:
+    """Codes d'action d'une station modifiée, déduits de son diff."""
+    codes = {ACTION_PAR_CHAMP[k] for k in result.get("diff", {}) if k in ACTION_PAR_CHAMP}
+    if "on" in result:
+        codes.add("ALL")
+    if "ant+" in result:
+        codes.add("AJO")
+    if "ant-" in result:
+        codes.add("SUP")
+    for ant in result.get("ant~", []):
+        if "az" in ant.get("diff", {}):
+            codes.add("CHZ")
+        if "emr+" in ant:
+            codes.add("AJO")
+        if "emr-" in ant:
+            codes.add("SUP")
+        for emr in ant.get("emr~", []):
+            if "on" in emr:
+                codes.add("ALL")
+            if "off" in emr:
+                codes.add("EXT")
+            if "ban+" in emr:
+                codes.add("AJO")
+            if "ban-" in emr:
+                codes.add("SUP")
+    return [c for c in ORDRE_ACTIONS if c in codes]
+
+
 def diff_station(sta_old: dict, sta_new: dict) -> dict | None:
     """
     Compare deux stations (même sta_nm_anfr).
-    Retourne None si identiques, sinon l'objet de diff compact.
+    Retourne None si aucun changement, sinon l'objet de diff compact.
     """
+    # Comparer les champs sur un même support quand c'est possible
+    communs = set(sta_old["supports"]) & set(sta_new["supports"])
+    sup_old = min(communs or sta_old["supports"], key=cle_sup)
+    sup_new = min(communs or sta_new["supports"], key=cle_sup)
+    sta_old = vue_support(sta_old, sup_old)
+    sta_new = vue_support(sta_new, sup_new)
+
     result = {
         "sta": sta_old["sta_nm_anfr"],
         "lat": sta_new.get("lat") or sta_old.get("lat"),
@@ -298,6 +437,8 @@ def diff_station(sta_old: dict, sta_new: dict) -> dict | None:
         result.pop("lat")
     if result["lon"] is None:
         result.pop("lon")
+    if sup_new or sup_old:
+        result["sup"] = sup_new or sup_old
 
     # Contexte station toujours present pour l'affichage dans le popup
     # On prend les valeurs nouvelles en priorite (ou anciennes si absentes)
@@ -309,10 +450,11 @@ def diff_station(sta_old: dict, sta_new: dict) -> dict | None:
             result[court] = v
 
     # Champs scalaires station
-    d = diff_champs(sta_old, sta_new, CHAMPS_STATION)
-    # lat/lon déjà gérés séparément — on les retire du diff si présents
-    d.pop("lat", None)
-    d.pop("lon", None)
+    d = diff_champs(sta_old, sta_new, {
+        k: v for k, v in CHAMPS_STATION.items() if k not in CHAMPS_STATION_HORS_DIFF
+    })
+    if not communs and sup_old != sup_new:
+        d["sup"] = [sup_old, sup_new]
     if d:
         result["diff"] = d
 
@@ -323,11 +465,11 @@ def diff_station(sta_old: dict, sta_new: dict) -> dict | None:
     ids_old = set(ant_old_map)
     ids_new = set(ant_new_map)
 
-    ant_add = [antenne_compact(ant_new_map[i]) for i in ids_new - ids_old]
-    ant_del = [antenne_compact(ant_old_map[i]) for i in ids_old - ids_new]
+    ant_add = [antenne_compact(ant_new_map[i]) for i in sorted(ids_new - ids_old)]
+    ant_del = [antenne_compact(ant_old_map[i]) for i in sorted(ids_old - ids_new)]
     ant_mod = []
 
-    for aer_id in ids_old & ids_new:
+    for aer_id in sorted(ids_old & ids_new):
         d_ant = diff_antenne(ant_old_map[aer_id], ant_new_map[aer_id])
         if d_ant:
             ant_mod.append(d_ant)
@@ -339,10 +481,17 @@ def diff_station(sta_old: dict, sta_new: dict) -> dict | None:
     if ant_mod:
         result["ant~"] = ant_mod
 
+    # Mise en service de la station, si aucun émetteur ne la porte déjà
+    emetteur_active = any("on" in e for a in ant_mod for e in a.get("emr~", []))
+    if sta_new.get("date_service") and not sta_old.get("date_service") and not emetteur_active:
+        result["on"] = sta_new["date_service"]
+
     # Champs contexte toujours presents - on verifie qu'il y a un vrai changement
-    ctx_keys = {"sta", "lat", "lon", "exp", "nat", "haut", "prop", "lieu", "adr", "cp", "insee"}
-    if set(result.keys()) <= ctx_keys:
+    if not result.keys() & {"diff", "on", "ant+", "ant-", "ant~"}:
         return None
+    codes = codes_action(result)
+    if codes:
+        result["act"] = codes
     return result
 
 
@@ -388,11 +537,15 @@ def main():
 
     # --- Ajouts ---
     log.info("Calcul des ajouts...")
-    ajouts = [station_compact(snap_new[s]) for s in sorted(stas_new - stas_old)]
+    def entiere(sta, code):
+        sup = min(sta["supports"], key=cle_sup)
+        return {**station_compact(vue_support(sta, sup)), "act": [code]}
+
+    ajouts = [entiere(snap_new[s], "AJO") for s in sorted(stas_new - stas_old)]
 
     # --- Suppressions ---
     log.info("Calcul des suppressions...")
-    suppressions = [station_compact(snap_old[s]) for s in sorted(stas_old - stas_new)]
+    suppressions = [entiere(snap_old[s], "SUP") for s in sorted(stas_old - stas_new)]
 
     # --- Modifications ---
     log.info("Calcul des modifications (%d stations communes)...", len(stas_old & stas_new))
@@ -414,6 +567,7 @@ def main():
 
     # --- Écriture ---
     output = {
+        "format": 2,
         "old": mois_old,
         "new": mois_new,
         "stats": stats,

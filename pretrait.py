@@ -29,6 +29,7 @@ import zipfile
 from collections import defaultdict
 from datetime import datetime
 from fnmatch import fnmatch
+from pathlib import Path
 
 logging.basicConfig(
     level=logging.INFO,
@@ -36,6 +37,13 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 log = logging.getLogger(__name__)
+DEFAULT_INSEE_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "anfr_hebdo"
+    / "files"
+    / "cc_insee"
+    / "cc_insee.csv"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -49,13 +57,14 @@ def find_zip(directory: str, mois: str, kind: str) -> str | None:
     Ex: 20260430-export-etalab-data.zip  →  mois=202604, kind=data
     """
     prefix = mois  # "202604"
-    for fname in sorted(os.listdir(directory)):
-        if not fname.endswith(".zip"):
-            continue
-        # Le nom commence par YYYYMMDD donc les 6 premiers chars = YYYYMM
-        if fname[:6] == prefix and kind in fname.lower():
-            return os.path.join(directory, fname)
-    return None
+    candidates = [
+        fname
+        for fname in os.listdir(directory)
+        if fname.endswith(".zip") and fname[:6] == prefix and kind in fname.lower()
+    ]
+    if not candidates:
+        return None
+    return os.path.join(directory, max(candidates))
 
 
 def open_txt_from_zip(zf: zipfile.ZipFile, filename: str):
@@ -106,6 +115,56 @@ def parse_date(s: str) -> str | None:
         except ValueError:
             pass
     return None
+
+
+def parse_float(s: str) -> float | None:
+    """Nombre ANFR (virgule ou point décimal) → float, ou None si vide/invalide."""
+    try:
+        return float(s.strip().replace(",", "."))
+    except (ValueError, AttributeError):
+        return None
+
+
+def parse_azimut(s: str) -> int | float | None:
+    """Azimut : entier si possible, sinon une décimale ("127,5" → 127.5)."""
+    v = parse_float(s)
+    if v is None:
+        return None
+    return int(v) if v.is_integer() else round(v, 1)
+
+
+def load_insee_mapping(filepath: str | Path) -> dict[str, str]:
+    """Charge le référentiel INSEE sous la forme {code_commune: 'CP VILLE'}."""
+    mapping = {}
+    with open(filepath, mode="r", encoding="ISO-8859-1", newline="") as file:
+        reader = csv.reader(file, delimiter=";")
+        for row in reader:
+            if len(row) < 3:
+                continue
+            code = row[0].strip().replace("\ufeff", "").upper()
+            if not code or code.startswith("#"):
+                continue
+            if code.isdigit():
+                code = code.zfill(5)
+            postal_code = row[2].strip()
+            city = row[1].strip()
+            if postal_code and city:
+                mapping[code] = f"{postal_code} {city}"
+    if not mapping:
+        raise ValueError(f"Aucune commune exploitable dans le référentiel INSEE : {filepath}")
+    return mapping
+
+
+def convert_insee_address(
+    insee_code: str | None,
+    postal_code: str | None,
+    insee_mapping: dict[str, str],
+) -> str | None:
+    """Remplace le code postal seul par le code postal et le nom de commune."""
+    code = (insee_code or "").strip().upper()
+    if code.isdigit():
+        code = code.zfill(5)
+    return insee_mapping.get(code, postal_code or None)
 
 
 def load_ref_dict(zf: zipfile.ZipFile, filename: str, key_col: str, value_col: str) -> dict:
@@ -178,6 +237,8 @@ def load_bandes(zf: zipfile.ZipFile) -> dict:
             continue
         fd = row.get("BAN_NB_F_DEB", "").strip().replace(",", ".")
         ff = row.get("BAN_NB_F_FIN", "").strip().replace(",", ".")
+        if not fd and not ff:
+            continue  # bande sans fréquence : aucune information
         bandes[emr_id].append({
             "f_debut": float(fd) if fd else None,
             "f_fin":   float(ff) if ff else None,
@@ -243,7 +304,7 @@ def load_antennes(zf: zipfile.ZipFile, refs: dict) -> tuple[dict, dict]:
             "type_antenne": refs["types_antenne"].get(tae_id, tae_id or None),
             "dimension":    float(dm_raw.replace(",", ".")) if dm_raw else None,
             "rayon":        row.get("AER_FG_RAYON", "").strip() or None,
-            "azimut":       int(az_raw) if az_raw.lstrip("-").isdigit() else None,
+            "azimut":       parse_azimut(az_raw),
             "alt_bas":      float(al_raw.replace(",", ".")) if al_raw else None,
             "sup_id":       sup_id or None,
         }
@@ -265,6 +326,7 @@ def stream_supports(
     antennes_by_key: dict,
     antennes_by_sup: dict,
     emetteurs: dict,
+    insee_mapping: dict[str, str],
     output_path: str,
 ) -> int:
     try:
@@ -326,7 +388,11 @@ def stream_supports(
                                    row.get("ADR_LB_ADD2", "").strip(),
                                    row.get("ADR_LB_ADD3", "").strip(),
                                ])) or None,
-                "code_postal": row.get("ADR_NM_CP", "").strip() or None,
+                "code_postal": convert_insee_address(
+                    row.get("COM_CD_INSEE"),
+                    row.get("ADR_NM_CP"),
+                    insee_mapping,
+                ),
                 "insee":       row.get("COM_CD_INSEE", "").strip() or None,
                 **station_info,
                 "antennes":    antennes_enrichies,
@@ -345,7 +411,13 @@ def stream_supports(
 # Traitement d'un mois
 # ---------------------------------------------------------------------------
 
-def process_mois(mois: str, data_dir: str, ref_dir: str, output_path: str):
+def process_mois(
+    mois: str,
+    data_dir: str,
+    ref_dir: str,
+    output_path: str,
+    insee_mapping: dict[str, str],
+):
     log.info("=== Traitement mois %s ===", mois)
 
     # Trouver les zips
@@ -377,7 +449,7 @@ def process_mois(mois: str, data_dir: str, ref_dir: str, output_path: str):
         count = stream_supports(
             zf, refs, stations,
             antennes_by_key, antennes_by_sup,
-            emetteurs, output_path,
+            emetteurs, insee_mapping, output_path,
         )
 
     size_mb = os.path.getsize(output_path) / 1_048_576
@@ -401,14 +473,19 @@ def main():
                         help="Répertoire de sortie des snapshots (défaut: répertoire courant)")
     parser.add_argument("--force", action="store_true",
                         help="Recalcule même si le snapshot existe déjà")
+    parser.add_argument("--insee", type=Path, default=DEFAULT_INSEE_PATH,
+                        help="CSV INSEE (défaut : référentiel partagé avec anfr_hebdo)")
     args = parser.parse_args()
 
     os.makedirs(args.outdir, exist_ok=True)
+    insee_mapping = load_insee_mapping(args.insee)
     t_global = datetime.now()
 
+    failed_months = []
     for mois in args.mois:
         if len(mois) != 6 or not mois.isdigit():
             log.error("Format de mois invalide : %s (attendu YYYYMM)", mois)
+            failed_months.append(mois)
             continue
 
         output_path = os.path.join(args.outdir, f"snapshot_{mois}.jsonl.gz")
@@ -418,14 +495,17 @@ def main():
             continue
 
         t0 = datetime.now()
-        ok = process_mois(mois, args.data, args.ref, output_path)
+        ok = process_mois(mois, args.data, args.ref, output_path, insee_mapping)
         elapsed = (datetime.now() - t0).total_seconds()
         if ok:
             log.info("Mois %s traité en %.1f s\n", mois, elapsed)
         else:
             log.error("Échec pour le mois %s\n", mois)
+            failed_months.append(mois)
 
     log.info("=== Total : %.1f s ===", (datetime.now() - t_global).total_seconds())
+    if failed_months:
+        raise SystemExit(f"Échec du prétraitement des mois : {', '.join(failed_months)}")
 
 
 if __name__ == "__main__":

@@ -56,7 +56,6 @@ def publish_diff(old_month: str, new_month: str, diff_dir: Path, site_dir: Path)
         archive,
         current,
         site_dir / "files" / "history_mensu.csv",
-        site_dir / "mensu" / "historique.html",
     ]
 
 

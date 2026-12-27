@@ -149,6 +149,7 @@ class DiffPublicationTests(unittest.TestCase):
             self.assertEqual((site_dir / "mensu" / "diff.json").read_bytes(), contents)
             self.assertEqual((site_dir / "mensu" / "diff_202610_202611.json").read_bytes(), contents)
             self.assertIn(site_dir / "files" / "history_mensu.csv", published)
+            self.assertNotIn(site_dir / "mensu" / "historique.html", published)
 
 
 if __name__ == "__main__":

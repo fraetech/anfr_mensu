@@ -1,0 +1,7 @@
+.anfr_mensu_state.json
+/data/*.zip
+/data/.*.part
+/ref/*.zip
+/ref/.*.part
+/snapshot_*.jsonl.gz
+/diff/diff_*.json.gz

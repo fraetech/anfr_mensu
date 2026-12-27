@@ -3,6 +3,7 @@ import gzip
 import json
 import tempfile
 import unittest
+from datetime import date
 from pathlib import Path
 import zipfile
 
@@ -12,9 +13,20 @@ import pretrait
 
 
 class InseeConversionTests(unittest.TestCase):
+    def test_csv_cell_defaults_for_missing_columns_and_short_rows(self):
+        self.assertEqual(pretrait.csv_cell(["value"], None, "missing"), "missing")
+        self.assertEqual(pretrait.csv_cell(["value"], 1, "missing"), "missing")
+        self.assertEqual(pretrait.csv_cell(["value"], 0, "missing"), "value")
+
     def test_parse_date_accepts_source_formats_and_rejects_invalid_dates(self):
         self.assertEqual(pretrait.parse_date("30/11/2026"), "2026-11-30")
         self.assertEqual(pretrait.parse_date("2026-11-30"), "2026-11-30")
+        self.assertEqual(pretrait.parse_date(" 30/11/2026 "), "2026-11-30")
+        self.assertEqual(pretrait.parse_date("1/2/2026"), "2026-02-01")
+        self.assertEqual(
+            pretrait.parse_date("15/10/0025"),
+            date(25, 10, 15).strftime("%Y-%m-%d"),
+        )
         self.assertIsNone(pretrait.parse_date("31/02/2026"))
 
     def test_insee_code_resolves_postcode_and_city(self):

@@ -8,6 +8,16 @@ import compare
 
 
 class EmitterActivationTests(unittest.TestCase):
+    def test_identical_emitters_are_ignored(self):
+        emitter = {
+            "emr_id": "123",
+            "systeme": "LTE 800",
+            "date_service": None,
+            "bandes": [{"f_debut": 791.0, "f_fin": 801.0, "unite": "M"}],
+        }
+
+        self.assertIsNone(compare.diff_emetteur(emitter, emitter.copy()))
+
     def test_activation_includes_current_frequency_bands(self):
         bands = [
             {"f_debut": 791.0, "f_fin": 801.0, "unite": "M"},

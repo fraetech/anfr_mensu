@@ -349,6 +349,9 @@ def diff_emetteur(emr_old: dict, emr_new: dict) -> dict | None:
     Retourne None si identiques, sinon l'objet de diff.
     Le systeme est toujours inclus pour l'affichage contextuel.
     """
+    if emr_old == emr_new:
+        return None
+
     sys_val = emr_old.get("systeme") or emr_new.get("systeme")
     result = {"emr": emr_new["emr_id"]}
     if sys_val:

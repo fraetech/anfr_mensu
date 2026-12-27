@@ -1,7 +1,9 @@
 import hashlib
+import os
 import tempfile
 import unittest
 import zipfile
+from datetime import datetime
 from pathlib import Path
 
 import functions_anfr
@@ -107,6 +109,127 @@ class LocalArchiveTests(unittest.TestCase):
             self.assertIsNotNone(latest_archive)
             assert latest_archive is not None
             self.assertEqual(Path(latest_archive).name, "20261031-export-etalab-data.zip")
+
+
+class ArchivePurgeTests(unittest.TestCase):
+    def test_purges_old_archives_snapshots_and_diffs_by_file_age(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            data_dir = root / "data"
+            ref_dir = root / "ref"
+            snapshot_dir = root / "snapshots"
+            diff_dir = root / "diff"
+            data_dir.mkdir()
+            ref_dir.mkdir()
+            snapshot_dir.mkdir()
+            diff_dir.mkdir()
+            now = datetime(2026, 12, 27, 12)
+            cutoff = datetime(2026, 9, 27, 12).timestamp()
+            expired = data_dir / "20260926-export-etalab-data.zip"
+            expired_ref = ref_dir / "20260927-export-etalab-ref.zip"
+            expired_snapshot = snapshot_dir / "snapshot_202609.jsonl.gz"
+            expired_diff = diff_dir / "diff_202608_202609.json.gz"
+            partial = data_dir / ".20260926-export-etalab-data.zip.abcd.part"
+            recent = data_dir / "20260928-export-etalab-data.zip"
+            unrelated = data_dir / "notes.zip"
+            published_latest = diff_dir / "diff.json"
+            for path in (
+                expired,
+                expired_ref,
+                expired_snapshot,
+                expired_diff,
+                partial,
+                recent,
+                unrelated,
+                published_latest,
+            ):
+                path.touch()
+            for path in (
+                expired,
+                expired_ref,
+                expired_snapshot,
+                expired_diff,
+                partial,
+                published_latest,
+            ):
+                os.utime(path, (cutoff - 1, cutoff - 1))
+            os.utime(recent, (now.timestamp(), now.timestamp()))
+
+            removed = functions_anfr.purge_expired_artifacts(
+                data_dir,
+                ref_dir,
+                snapshot_dir,
+                diff_dir,
+                now=now,
+            )
+
+            self.assertEqual(
+                set(removed),
+                {
+                    expired,
+                    expired_ref,
+                    expired_snapshot,
+                    expired_diff,
+                    partial,
+                    published_latest,
+                },
+            )
+            for path in removed:
+                self.assertFalse(path.exists())
+            self.assertTrue(recent.exists())
+            self.assertTrue(unrelated.exists())
+
+
+class ProcessedUpdateStateTests(unittest.TestCase):
+    def test_saved_state_tracks_source_metadata_for_the_processed_pair(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            resources = {
+                month: {
+                    kind: functions_anfr.ExportResource(
+                        month=month,
+                        kind=kind,
+                        filename=f"{month}30-export-etalab-{kind}.zip",
+                        url=f"https://static.data.gouv.fr/{month}-{kind}.zip",
+                        created_at="2026-12-01T00:00:00+00:00",
+                    )
+                    for kind in ("data", "ref")
+                }
+                for month in ("202610", "202611")
+            }
+            state_path = root / "state.json"
+
+            functions_anfr.save_processed_update(
+                resources,
+                "202610",
+                "202611",
+                state_path=state_path,
+            )
+            state = functions_anfr.load_processed_update(state_path)
+
+            self.assertTrue(
+                functions_anfr.processed_update_matches(
+                    state, resources, "202610", "202611"
+                )
+            )
+            changed_resources = {
+                **resources,
+                "202611": {
+                    **resources["202611"],
+                    "data": functions_anfr.ExportResource(
+                        month="202611",
+                        kind="data",
+                        filename="20261130-export-etalab-data.zip",
+                        url="https://static.data.gouv.fr/updated-data.zip",
+                        created_at="2026-12-02T00:00:00+00:00",
+                    ),
+                },
+            }
+            self.assertFalse(
+                functions_anfr.processed_update_matches(
+                    state, changed_resources, "202610", "202611"
+                )
+            )
 
 
 if __name__ == "__main__":

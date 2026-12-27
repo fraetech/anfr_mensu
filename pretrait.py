@@ -76,9 +76,12 @@ def csv_rows_with_columns(file):
 
 def csv_cell(row: list[str], index: int | None, default: str = "") -> str:
     """Accède à une colonne sans construire le dictionnaire de DictReader."""
-    if index is None or index >= len(row):
+    if index is None:
         return default
-    return row[index]
+    try:
+        return row[index]
+    except IndexError:
+        return default
 
 
 def open_txt_from_zip(zf: zipfile.ZipFile, filename: str):
@@ -121,20 +124,31 @@ def dms_to_decimal(deg, mn, sc, hemi: str) -> float | None:
 
 def parse_date(s: str) -> str | None:
     """DD/MM/YYYY → YYYY-MM-DD, ou None si vide/invalide."""
-    if not s or not s.strip():
+    if not s:
         return None
-    parts = s.strip().split("/")
-    if len(parts) == 3:
-        day, month, year = parts
+    value = s.strip()
+    if not value:
+        return None
+    if len(value) == 10 and value[2] == "/" and value[5] == "/":
+        day, month, year = value[:2], value[3:5], value[6:]
+    elif len(value) == 10 and value[4] == "-" and value[7] == "-":
+        year, month, day = value[:4], value[5:7], value[8:]
     else:
-        parts = s.strip().split("-")
-        if len(parts) != 3:
-            return None
-        year, month, day = parts
+        parts = value.split("/")
+        if len(parts) == 3:
+            day, month, year = parts
+        else:
+            parts = value.split("-")
+            if len(parts) != 3:
+                return None
+            year, month, day = parts
     if len(year) != 4:
         return None
     try:
-        return date(int(year), int(month), int(day)).strftime("%Y-%m-%d")
+        parsed = date(int(year), int(month), int(day))
+        if parsed.year < 1000:
+            return parsed.strftime("%Y-%m-%d")
+        return parsed.isoformat()
     except ValueError:
         return None
 

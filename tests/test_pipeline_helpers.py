@@ -12,6 +12,11 @@ import pretrait
 
 
 class InseeConversionTests(unittest.TestCase):
+    def test_parse_date_accepts_source_formats_and_rejects_invalid_dates(self):
+        self.assertEqual(pretrait.parse_date("30/11/2026"), "2026-11-30")
+        self.assertEqual(pretrait.parse_date("2026-11-30"), "2026-11-30")
+        self.assertIsNone(pretrait.parse_date("31/02/2026"))
+
     def test_insee_code_resolves_postcode_and_city(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             reference = Path(temporary_directory) / "cc_insee.csv"
@@ -55,6 +60,60 @@ class InseeConversionTests(unittest.TestCase):
 
         self.assertEqual(count, 1)
         self.assertEqual(station["code_postal"], "01400 L ABERGEMENT")
+
+    def test_compact_band_join_keeps_snapshot_json_shape(self):
+        support_csv = (
+            "SUP_ID;STA_NM_ANFR;COM_CD_INSEE;ADR_NM_CP\n"
+            "SUP1;STA1;01001;01400\n"
+        )
+        antenna_csv = (
+            "STA_NM_ANFR;AER_ID;TAE_ID;SUP_ID;AER_NB_AZIMUT;"
+            "AER_NB_ALT_BAS;AER_NB_DIMENSION;AER_FG_RAYON\n"
+            "STA1;AER1;TYPE1;SUP1;120;20;2,7;D\n"
+        )
+        emitter_csv = (
+            "STA_NM_ANFR;AER_ID;EMR_ID;EMR_LB_SYSTEME;EMR_DT_SERVICE\n"
+            "STA1;AER1;EMR1;LTE 800;30/11/2026\n"
+        )
+        band_csv = (
+            "EMR_ID;BAN_NB_F_DEB;BAN_NB_F_FIN;BAN_FG_UNITE\n"
+            "EMR1;791;801;M\n"
+        )
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            archive_path = root / "data.zip"
+            snapshot_path = root / "snapshot.jsonl.gz"
+            with zipfile.ZipFile(archive_path, "w") as archive:
+                archive.writestr("SUP_SUPPORT.txt", support_csv)
+                archive.writestr("SUP_ANTENNE.txt", antenna_csv)
+                archive.writestr("SUP_EMETTEUR.txt", emitter_csv)
+                archive.writestr("SUP_BANDE.txt", band_csv)
+
+            with zipfile.ZipFile(archive_path) as archive:
+                bands = pretrait.load_bandes(archive)
+                emitters = pretrait.load_emetteurs(archive, bands)
+                antennas_by_key, antennas_by_support = pretrait.load_antennes(
+                    archive, {"types_antenne": {"TYPE1": "Panneau"}}
+                )
+                pretrait.stream_supports(
+                    archive,
+                    {"natures": {}, "proprietaires": {}},
+                    {},
+                    antennas_by_key,
+                    antennas_by_support,
+                    emitters,
+                    {},
+                    str(snapshot_path),
+                )
+
+            with gzip.open(snapshot_path, "rt", encoding="utf-8") as file:
+                snapshot = json.loads(file.readline())
+
+        self.assertEqual(
+            snapshot["antennes"][0]["emetteurs"][0]["bandes"],
+            [{"f_debut": 791.0, "f_fin": 801.0, "unite": "M"}],
+        )
 
 
 class HistoryTests(unittest.TestCase):

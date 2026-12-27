@@ -25,10 +25,14 @@ Conventions JSON de sortie (format 2) :
 
 import argparse
 import gzip
+import itertools
 import json
 import logging
 import os
+import sqlite3
 import sys
+import tempfile
+import zlib
 from collections import defaultdict
 from datetime import datetime
 
@@ -105,9 +109,20 @@ def fusionner_station(sta: dict, ligne: dict) -> None:
     """
     sup = ligne.get("sup_id")
     if sup not in sta["supports"]:
-        sta["supports"][sup] = ligne
-    connues = {a["aer_id"] for a in sta["antennes"]}
-    sta["antennes"] += [a for a in ligne.get("antennes", []) if a["aer_id"] not in connues]
+        sta["supports"][sup] = {
+            key: value for key, value in ligne.items() if key != "antennes"
+        }
+    antennes = ligne.get("antennes", [])
+    if not antennes:
+        return
+    connues = sta.get("_aer_ids")
+    if connues is None:
+        connues = sta["_aer_ids"] = set()
+    for antenne in antennes:
+        aer_id = antenne["aer_id"]
+        if aer_id not in connues:
+            connues.add(aer_id)
+            sta["antennes"].append(antenne)
 
 
 def vue_support(sta: dict, sup: str | None) -> dict:
@@ -123,9 +138,8 @@ def cle_sup(sup: str | None) -> tuple:
 
 def read_snapshot(path: str) -> dict:
     """
-    Lit un .jsonl.gz ligne par ligne.
-    Retourne un dict {sta_nm_anfr: objet_station}.
-    ~50 Mo gzippé → ~200-300 Mo décompressé en RAM, acceptable sur RPi 4.
+    Charge un snapshot en mémoire, principalement utile pour les petits fichiers.
+    Le pipeline utilise iter_snapshot_pairs pour borner l'usage mémoire.
     """
     data = {}
     with gzip.open(path, "rt", encoding="utf-8") as f:
@@ -142,6 +156,91 @@ def read_snapshot(path: str) -> dict:
             fusionner_station(data[sta], obj)
     log.info("  %s : %d stations", os.path.basename(path), len(data))
     return data
+
+
+def _charger_snapshot_sqlite(connection: sqlite3.Connection, path: str, cote: int) -> None:
+    """Indexe les lignes d'un snapshot sur disque sans conserver les stations en RAM."""
+    batch = []
+    lus = 0
+    with gzip.open(path, "rt", encoding="utf-8") as fichier:
+        for sequence, ligne in enumerate(fichier):
+            ligne = ligne.strip()
+            if not ligne:
+                continue
+            station = json.loads(ligne).get("sta_nm_anfr")
+            if not station:
+                continue
+            batch.append((station, cote, sequence, zlib.compress(ligne.encode("utf-8"), 1)))
+            if len(batch) >= 2_000:
+                connection.executemany(
+                    "INSERT INTO snapshots (sta, side, seq, payload) VALUES (?, ?, ?, ?)",
+                    batch,
+                )
+                lus += len(batch)
+                batch.clear()
+                if lus % 50_000 == 0:
+                    log.info("  ... %s : %d lignes indexées", os.path.basename(path), lus)
+    if batch:
+        connection.executemany(
+            "INSERT INTO snapshots (sta, side, seq, payload) VALUES (?, ?, ?, ?)",
+            batch,
+        )
+        lus += len(batch)
+    log.info("  %s : %d lignes indexées", os.path.basename(path), lus)
+
+
+def iter_snapshot_pairs(old_path: str, new_path: str, temp_dir: str):
+    """
+    Parcourt l'union des stations sans charger les deux snapshots en mémoire.
+    Les lignes compressées temporairement dans SQLite sont lues dans l'ordre
+    station/support, ce qui limite l'usage mémoire à une station à la fois.
+    """
+    with tempfile.TemporaryDirectory(prefix="anfr-compare-", dir=temp_dir) as temp:
+        database = os.path.join(temp, "snapshots.sqlite3")
+        connection = sqlite3.connect(database)
+        try:
+            connection.execute("PRAGMA journal_mode=OFF")
+            connection.execute("PRAGMA synchronous=OFF")
+            connection.execute("PRAGMA temp_store=FILE")
+            connection.execute("PRAGMA cache_size=-8192")
+            connection.execute(
+                "CREATE TABLE snapshots (sta TEXT, side INTEGER, seq INTEGER, payload BLOB)"
+            )
+            log.info("Indexation de l'ancien snapshot...")
+            _charger_snapshot_sqlite(connection, old_path, 0)
+            log.info("Indexation du nouveau snapshot...")
+            _charger_snapshot_sqlite(connection, new_path, 1)
+            connection.commit()
+            connection.execute(
+                "CREATE INDEX snapshots_by_station ON snapshots (sta, side, seq)"
+            )
+            cursor = connection.execute(
+                "SELECT sta, side, payload FROM snapshots ORDER BY sta, side, seq"
+            )
+            for station_id, rows in itertools.groupby(cursor, key=lambda row: row[0]):
+                station_old = None
+                station_new = None
+                for _, side, payload in rows:
+                    ligne = json.loads(zlib.decompress(payload))
+                    if side == 0:
+                        if station_old is None:
+                            station_old = {
+                                "sta_nm_anfr": station_id,
+                                "antennes": [],
+                                "supports": {},
+                            }
+                        fusionner_station(station_old, ligne)
+                    else:
+                        if station_new is None:
+                            station_new = {
+                                "sta_nm_anfr": station_id,
+                                "antennes": [],
+                                "supports": {},
+                            }
+                        fusionner_station(station_new, ligne)
+                yield station_id, station_old, station_new
+        finally:
+            connection.close()
 
 
 def diff_champs(obj_old: dict, obj_new: dict, mapping: dict) -> dict:
@@ -325,6 +424,9 @@ def diff_antenne(ant_old: dict, ant_new: dict) -> dict | None:
     Le contexte de l'antenne (type, azimut, systemes) est toujours inclus
     pour permettre l'affichage sans lookup supplementaire.
     """
+    if ant_old == ant_new:
+        return None
+
     result = {"aer": ant_old["aer_id"]}
 
     # Contexte : valeurs courantes de l'antenne + systemes portes
@@ -421,6 +523,9 @@ def diff_station(sta_old: dict, sta_new: dict) -> dict | None:
     Compare deux stations (même sta_nm_anfr).
     Retourne None si aucun changement, sinon l'objet de diff compact.
     """
+    if sta_old == sta_new:
+        return None
+
     # Comparer les champs sur un même support quand c'est possible
     communs = set(sta_old["supports"]) & set(sta_new["supports"])
     sup_old = min(communs or sta_old["supports"], key=cle_sup)
@@ -526,37 +631,35 @@ def main():
     log.info("=== Diff ANFR %s → %s ===", mois_old, mois_new)
     t0 = datetime.now()
 
-    # Chargement des deux snapshots en RAM
-    log.info("Chargement ancien snapshot...")
-    snap_old = read_snapshot(args.old)
-    log.info("Chargement nouveau snapshot...")
-    snap_new = read_snapshot(args.new)
+    # --- Comparaison progressive des snapshots ---
+    log.info("Comparaison des stations (index temporaire SQLite)...")
+    ajouts = []
+    suppressions = []
+    modifications = []
 
-    stas_old = set(snap_old)
-    stas_new = set(snap_new)
-
-    # --- Ajouts ---
-    log.info("Calcul des ajouts...")
     def entiere(sta, code):
         sup = min(sta["supports"], key=cle_sup)
         return {**station_compact(vue_support(sta, sup)), "act": [code]}
 
-    ajouts = [entiere(snap_new[s], "AJO") for s in sorted(stas_new - stas_old)]
-
-    # --- Suppressions ---
-    log.info("Calcul des suppressions...")
-    suppressions = [entiere(snap_old[s], "SUP") for s in sorted(stas_old - stas_new)]
-
-    # --- Modifications ---
-    log.info("Calcul des modifications (%d stations communes)...", len(stas_old & stas_new))
-    modifications = []
-    communes = stas_old & stas_new
-    for i, sta_id in enumerate(sorted(communes)):
-        d = diff_station(snap_old[sta_id], snap_new[sta_id])
-        if d:
-            modifications.append(d)
-        if (i + 1) % 50_000 == 0:
-            log.info("  ... %d / %d comparées (%d modifs)", i + 1, len(communes), len(modifications))
+    for i, (_, sta_old, sta_new) in enumerate(
+        iter_snapshot_pairs(args.old, args.new, args.out), start=1
+    ):
+        if sta_old is None:
+            ajouts.append(entiere(sta_new, "AJO"))
+        elif sta_new is None:
+            suppressions.append(entiere(sta_old, "SUP"))
+        else:
+            modification = diff_station(sta_old, sta_new)
+            if modification:
+                modifications.append(modification)
+        if i % 50_000 == 0:
+            log.info(
+                "  ... %d stations comparées (+%d / -%d / ~%d)",
+                i,
+                len(ajouts),
+                len(suppressions),
+                len(modifications),
+            )
 
     stats = {
         "add": len(ajouts),
@@ -580,7 +683,7 @@ def main():
         output["mod"] = modifications
 
     log.info("Écriture → %s", out_path)
-    with gzip.open(out_path, "wt", encoding="utf-8") as f:
+    with gzip.open(out_path, "wt", encoding="utf-8", compresslevel=1) as f:
         json.dump(output, f, ensure_ascii=False, separators=(",", ":"))
 
     size_mb = os.path.getsize(out_path) / 1_048_576

@@ -27,7 +27,7 @@ import os
 import sys
 import zipfile
 from collections import defaultdict
-from datetime import datetime
+from datetime import date, datetime
 from fnmatch import fnmatch
 from pathlib import Path
 
@@ -65,6 +65,20 @@ def find_zip(directory: str, mois: str, kind: str) -> str | None:
     if not candidates:
         return None
     return os.path.join(directory, max(candidates))
+
+
+def csv_rows_with_columns(file):
+    """Retourne un lecteur CSV rapide et l'index de chaque colonne."""
+    reader = csv.reader(file, delimiter=";")
+    columns = {name: index for index, name in enumerate(next(reader, []))}
+    return reader, columns
+
+
+def csv_cell(row: list[str], index: int | None, default: str = "") -> str:
+    """Accède à une colonne sans construire le dictionnaire de DictReader."""
+    if index is None or index >= len(row):
+        return default
+    return row[index]
 
 
 def open_txt_from_zip(zf: zipfile.ZipFile, filename: str):
@@ -109,12 +123,20 @@ def parse_date(s: str) -> str | None:
     """DD/MM/YYYY → YYYY-MM-DD, ou None si vide/invalide."""
     if not s or not s.strip():
         return None
-    for fmt in ("%d/%m/%Y", "%Y-%m-%d"):
-        try:
-            return datetime.strptime(s.strip(), fmt).strftime("%Y-%m-%d")
-        except ValueError:
-            pass
-    return None
+    parts = s.strip().split("/")
+    if len(parts) == 3:
+        day, month, year = parts
+    else:
+        parts = s.strip().split("-")
+        if len(parts) != 3:
+            return None
+        year, month, day = parts
+    if len(year) != 4:
+        return None
+    try:
+        return date(int(year), int(month), int(day)).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
 
 
 def parse_float(s: str) -> float | None:
@@ -206,73 +228,107 @@ def load_refs(ref_zip_path: str) -> dict:
 
 def load_stations(zf: zipfile.ZipFile, refs: dict) -> dict:
     f = open_txt_from_zip(zf, "SUP_STATION.txt")
-    reader = csv.DictReader(f, delimiter=";")
+    reader, columns = csv_rows_with_columns(f)
+    sta_col = columns["STA_NM_ANFR"]
+    adm_col = columns.get("ADM_ID")
+    comsis_col = columns.get("DEM_NM_COMSIS")
+    implant_col = columns.get("DTE_IMPLANTATION")
+    modif_col = columns.get("DTE_MODIF")
+    service_col = columns.get("DTE_EN_SERVICE")
     stations = {}
     for row in reader:
-        sta = row["STA_NM_ANFR"].strip()
-        adm_id = row.get("ADM_ID", "").strip()
+        sta = csv_cell(row, sta_col).strip()
+        adm_id = csv_cell(row, adm_col).strip()
         stations[sta] = {
             "exploitant":        refs["exploitants"].get(adm_id, adm_id or None),
-            "dem_comsis":        row.get("DEM_NM_COMSIS", "").strip() or None,
-            "date_implantation": parse_date(row.get("DTE_IMPLANTATION", "")),
-            "date_modif":        parse_date(row.get("DTE_MODIF", "")),
-            "date_service":      parse_date(row.get("DTE_EN_SERVICE", "")),
+            "dem_comsis":        csv_cell(row, comsis_col).strip() or None,
+            "date_implantation": parse_date(csv_cell(row, implant_col)),
+            "date_modif":        parse_date(csv_cell(row, modif_col)),
+            "date_service":      parse_date(csv_cell(row, service_col)),
         }
     log.info("  SUP_STATION  : %d stations", len(stations))
     return stations
 
 
 def load_bandes(zf: zipfile.ZipFile) -> dict:
-    """dict {EMR_ID: [{f_debut, f_fin, unite}]}"""
+    """Charge les bandes en tuples compacts : {EMR_ID: [(debut, fin, unite)]}."""
     try:
         f = open_txt_from_zip(zf, "SUP_BANDE.txt")
     except FileNotFoundError as e:
         log.warning("  %s", e)
         return {}
-    reader = csv.DictReader(f, delimiter=";")
+    reader, columns = csv_rows_with_columns(f)
+    emr_col = columns.get("EMR_ID")
+    start_col = columns.get("BAN_NB_F_DEB")
+    end_col = columns.get("BAN_NB_F_FIN")
+    unit_col = columns.get("BAN_FG_UNITE")
     bandes: dict = defaultdict(list)
+    band_count = 0
     for row in reader:
-        emr_id = row.get("EMR_ID", "").strip()
+        emr_id = csv_cell(row, emr_col).strip()
         if not emr_id:
             continue
-        fd = row.get("BAN_NB_F_DEB", "").strip().replace(",", ".")
-        ff = row.get("BAN_NB_F_FIN", "").strip().replace(",", ".")
+        fd = csv_cell(row, start_col).strip().replace(",", ".")
+        ff = csv_cell(row, end_col).strip().replace(",", ".")
         if not fd and not ff:
             continue  # bande sans fréquence : aucune information
-        bandes[emr_id].append({
-            "f_debut": float(fd) if fd else None,
-            "f_fin":   float(ff) if ff else None,
-            "unite":   row.get("BAN_FG_UNITE", "").strip() or None,
-        })
-    log.info("  SUP_BANDE    : %d émetteurs avec bandes", len(bandes))
+        bandes[emr_id].append((
+            float(fd) if fd else None,
+            float(ff) if ff else None,
+            csv_cell(row, unit_col).strip() or None,
+        ))
+        band_count += 1
+    log.info(
+        "  SUP_BANDE    : %d émetteurs avec bandes (%d bandes)",
+        len(bandes),
+        band_count,
+    )
     return dict(bandes)
 
 
 def load_emetteurs(zf: zipfile.ZipFile, bandes: dict) -> dict:
     """
     dict {(STA_NM_ANFR, AER_ID): [{systeme, date_service, bandes}]}
-    Fusionne les bandes immédiatement puis vide le dict bandes.
+    Associe les bandes compactes puis vide le dictionnaire source.
     """
     try:
         f = open_txt_from_zip(zf, "SUP_EMETTEUR.txt")
     except FileNotFoundError as e:
         log.error("  %s", e)
         return {}
-    reader = csv.DictReader(f, delimiter=";")
+    reader, columns = csv_rows_with_columns(f)
+    sta_col = columns["STA_NM_ANFR"]
+    aer_col = columns.get("AER_ID")
+    emr_col = columns.get("EMR_ID")
+    system_col = columns.get("EMR_LB_SYSTEME")
+    service_col = columns.get("EMR_DT_SERVICE")
     emetteurs: dict = defaultdict(list)
     for row in reader:
-        sta    = row["STA_NM_ANFR"].strip()
-        aer_id = row.get("AER_ID", "").strip()
-        emr_id = row.get("EMR_ID", "").strip()
+        sta    = csv_cell(row, sta_col).strip()
+        aer_id = csv_cell(row, aer_col).strip()
+        emr_id = csv_cell(row, emr_col).strip()
         emetteurs[(sta, aer_id)].append({
             "emr_id":       emr_id,
-            "systeme":      row.get("EMR_LB_SYSTEME", "").strip() or None,
-            "date_service": parse_date(row.get("EMR_DT_SERVICE", "")),
+            "systeme":      csv_cell(row, system_col).strip() or None,
+            "date_service": parse_date(csv_cell(row, service_col)),
             "bandes":       bandes.get(emr_id, []),
         })
     bandes.clear()  # libère la RAM
     log.info("  SUP_EMETTEUR : %d (sta, aer) avec émetteurs", len(emetteurs))
     return dict(emetteurs)
+
+
+def emetteur_snapshot(emetteur: dict) -> dict:
+    """Convertit les bandes internes compactes vers le format JSON du snapshot."""
+    return {
+        "emr_id": emetteur["emr_id"],
+        "systeme": emetteur["systeme"],
+        "date_service": emetteur["date_service"],
+        "bandes": [
+            {"f_debut": debut, "f_fin": fin, "unite": unite}
+            for debut, fin, unite in emetteur["bandes"]
+        ],
+    }
 
 
 def load_antennes(zf: zipfile.ZipFile, refs: dict) -> tuple[dict, dict]:
@@ -286,24 +342,32 @@ def load_antennes(zf: zipfile.ZipFile, refs: dict) -> tuple[dict, dict]:
     except FileNotFoundError as e:
         log.error("  %s", e)
         return {}, {}
-    reader = csv.DictReader(f, delimiter=";")
+    reader, columns = csv_rows_with_columns(f)
+    sta_col = columns["STA_NM_ANFR"]
+    aer_col = columns.get("AER_ID")
+    type_col = columns.get("TAE_ID")
+    sup_col = columns.get("SUP_ID")
+    az_col = columns.get("AER_NB_AZIMUT")
+    alt_col = columns.get("AER_NB_ALT_BAS")
+    dim_col = columns.get("AER_NB_DIMENSION")
+    ray_col = columns.get("AER_FG_RAYON")
     antennes_by_key: dict = {}
     antennes_by_sup: dict = defaultdict(list)
     for row in reader:
-        sta    = row["STA_NM_ANFR"].strip()
-        aer_id = row.get("AER_ID", "").strip()
-        tae_id = row.get("TAE_ID", "").strip()
-        sup_id = row.get("SUP_ID", "").strip()
-        az_raw = row.get("AER_NB_AZIMUT", "").strip()
-        al_raw = row.get("AER_NB_ALT_BAS", "").strip()
-        dm_raw = row.get("AER_NB_DIMENSION", "").strip()
+        sta    = csv_cell(row, sta_col).strip()
+        aer_id = csv_cell(row, aer_col).strip()
+        tae_id = csv_cell(row, type_col).strip()
+        sup_id = csv_cell(row, sup_col).strip()
+        az_raw = csv_cell(row, az_col).strip()
+        al_raw = csv_cell(row, alt_col).strip()
+        dm_raw = csv_cell(row, dim_col).strip()
 
         key = (sta, aer_id)
         antennes_by_key[key] = {
             "aer_id":       aer_id,
             "type_antenne": refs["types_antenne"].get(tae_id, tae_id or None),
             "dimension":    float(dm_raw.replace(",", ".")) if dm_raw else None,
-            "rayon":        row.get("AER_FG_RAYON", "").strip() or None,
+            "rayon":        csv_cell(row, ray_col).strip() or None,
             "azimut":       parse_azimut(az_raw),
             "alt_bas":      float(al_raw.replace(",", ".")) if al_raw else None,
             "sup_id":       sup_id or None,
@@ -335,44 +399,78 @@ def stream_supports(
         log.error("  %s", e)
         return 0
 
+    support_column_names = (
+        "SUP_ID",
+        "STA_NM_ANFR",
+        "COR_NB_DG_LAT",
+        "COR_NB_MN_LAT",
+        "COR_NB_SC_LAT",
+        "COR_CD_NS_LAT",
+        "COR_NB_DG_LON",
+        "COR_NB_MN_LON",
+        "COR_NB_SC_LON",
+        "COR_CD_EW_LON",
+        "NAT_ID",
+        "TPO_ID",
+        "SUP_NM_HAUT",
+        "ADR_LB_LIEU",
+        "ADR_LB_ADD1",
+        "ADR_LB_ADD2",
+        "ADR_LB_ADD3",
+        "COM_CD_INSEE",
+        "ADR_NM_CP",
+    )
+
     count = 0
     skipped = 0
 
-    with gzip.open(output_path, "wt", encoding="utf-8") as f_out:
-        reader = csv.DictReader(f, delimiter=";")
+    # Compression rapide : le snapshot reste gzipé, mais ne consomme pas
+    # plusieurs minutes de CPU sur une machine peu puissante.
+    with gzip.open(output_path, "wt", encoding="utf-8", compresslevel=1) as f_out:
+        reader, columns = csv_rows_with_columns(f)
+        output_columns = {name: columns.get(name) for name in support_column_names}
         for row in reader:
-            sup_id = row.get("SUP_ID", "").strip()
-            sta    = row.get("STA_NM_ANFR", "").strip()
+            sup_id = csv_cell(row, output_columns["SUP_ID"]).strip()
+            sta    = csv_cell(row, output_columns["STA_NM_ANFR"]).strip()
 
             if not sta:
                 skipped += 1
                 continue
 
             lat = dms_to_decimal(
-                row.get("COR_NB_DG_LAT", ""), row.get("COR_NB_MN_LAT", ""),
-                row.get("COR_NB_SC_LAT", ""), row.get("COR_CD_NS_LAT", "N"),
+                csv_cell(row, output_columns["COR_NB_DG_LAT"]),
+                csv_cell(row, output_columns["COR_NB_MN_LAT"]),
+                csv_cell(row, output_columns["COR_NB_SC_LAT"]),
+                csv_cell(row, output_columns["COR_CD_NS_LAT"], "N"),
             )
             lon = dms_to_decimal(
-                row.get("COR_NB_DG_LON", ""), row.get("COR_NB_MN_LON", ""),
-                row.get("COR_NB_SC_LON", ""), row.get("COR_CD_EW_LON", "E"),
+                csv_cell(row, output_columns["COR_NB_DG_LON"]),
+                csv_cell(row, output_columns["COR_NB_MN_LON"]),
+                csv_cell(row, output_columns["COR_NB_SC_LON"]),
+                csv_cell(row, output_columns["COR_CD_EW_LON"], "E"),
             )
 
-            nat_id  = row.get("NAT_ID", "").strip()
-            tpo_id  = row.get("TPO_ID", "").strip()
-            haut_r  = row.get("SUP_NM_HAUT", "").strip()
+            nat_id  = csv_cell(row, output_columns["NAT_ID"]).strip()
+            tpo_id  = csv_cell(row, output_columns["TPO_ID"]).strip()
+            haut_r  = csv_cell(row, output_columns["SUP_NM_HAUT"]).strip()
 
             # Jointure station
             station_info = stations.get(sta, {})
 
             # Antennes de ce support via l'index sup_id, filtrées par sta
             # (un support peut heberger plusieurs stations distinctes)
-            ant_keys = [k for k in antennes_by_sup.get(sup_id, []) if k[0] == sta]
+            ant_keys = antennes_by_sup.get(sup_id, [])
             antennes_enrichies = []
             for key in ant_keys:
+                if key[0] != sta:
+                    continue
                 ant = antennes_by_key[key]
                 aer_id = ant["aer_id"]
                 ems = emetteurs.get((sta, aer_id), [])
-                antennes_enrichies.append({**ant, "emetteurs": ems})
+                antennes_enrichies.append({
+                    **ant,
+                    "emetteurs": [emetteur_snapshot(emr) for emr in ems],
+                })
 
             obj = {
                 "sta_nm_anfr": sta,
@@ -382,23 +480,23 @@ def stream_supports(
                 "nature":      refs["natures"].get(nat_id, nat_id or None),
                 "hauteur":     float(haut_r.replace(",", ".")) if haut_r else None,
                 "proprietaire": refs["proprietaires"].get(tpo_id, tpo_id or None),
-                "lieu":        row.get("ADR_LB_LIEU", "").strip() or None,
+                "lieu":        csv_cell(row, output_columns["ADR_LB_LIEU"]).strip() or None,
                 "adresse":     " ".join(filter(None, [
-                                   row.get("ADR_LB_ADD1", "").strip(),
-                                   row.get("ADR_LB_ADD2", "").strip(),
-                                   row.get("ADR_LB_ADD3", "").strip(),
+                                   csv_cell(row, output_columns["ADR_LB_ADD1"]).strip(),
+                                   csv_cell(row, output_columns["ADR_LB_ADD2"]).strip(),
+                                   csv_cell(row, output_columns["ADR_LB_ADD3"]).strip(),
                                ])) or None,
                 "code_postal": convert_insee_address(
-                    row.get("COM_CD_INSEE"),
-                    row.get("ADR_NM_CP"),
+                    csv_cell(row, output_columns["COM_CD_INSEE"]),
+                    csv_cell(row, output_columns["ADR_NM_CP"]),
                     insee_mapping,
                 ),
-                "insee":       row.get("COM_CD_INSEE", "").strip() or None,
+                "insee":       csv_cell(row, output_columns["COM_CD_INSEE"]).strip() or None,
                 **station_info,
                 "antennes":    antennes_enrichies,
             }
 
-            f_out.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            f_out.write(json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + "\n")
             count += 1
             if count % 50_000 == 0:
                 log.info("    ... %d supports écrits", count)
@@ -440,17 +538,30 @@ def process_mois(
     # DATA : on ouvre le zip une seule fois et on charge tout dans l'ordre optimal
     log.info("Chargement DATA depuis : %s", os.path.basename(data_zip))
     with zipfile.ZipFile(data_zip, "r") as zf:
+        phase_started = datetime.now()
         stations = load_stations(zf, refs)
-        bandes   = load_bandes(zf)
-        emetteurs = load_emetteurs(zf, bandes)   # vide bandes après fusion
-        antennes_by_key, antennes_by_sup = load_antennes(zf, refs)
+        log.info("  Temps SUP_STATION : %.1f s", (datetime.now() - phase_started).total_seconds())
 
+        phase_started = datetime.now()
+        bandes   = load_bandes(zf)
+        log.info("  Temps SUP_BANDE   : %.1f s", (datetime.now() - phase_started).total_seconds())
+
+        phase_started = datetime.now()
+        emetteurs = load_emetteurs(zf, bandes)   # vide bandes après fusion
+        log.info("  Temps SUP_EMETTEUR : %.1f s", (datetime.now() - phase_started).total_seconds())
+
+        phase_started = datetime.now()
+        antennes_by_key, antennes_by_sup = load_antennes(zf, refs)
+        log.info("  Temps SUP_ANTENNE : %.1f s", (datetime.now() - phase_started).total_seconds())
+
+        phase_started = datetime.now()
         log.info("Stream SUP_SUPPORT → %s", output_path)
         count = stream_supports(
             zf, refs, stations,
             antennes_by_key, antennes_by_sup,
             emetteurs, insee_mapping, output_path,
         )
+        log.info("  Temps SUP_SUPPORT : %.1f s", (datetime.now() - phase_started).total_seconds())
 
     size_mb = os.path.getsize(output_path) / 1_048_576
     log.info("→ %s : %.1f Mo (%d enregistrements)", output_path, size_mb, count)
